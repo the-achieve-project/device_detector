@@ -1,0 +1,11 @@
+# Platform team must approve CI and container build changes (incident policy, 2026-11-29)
+/.github/ @the-achieve-project/platform
+/CODEOWNERS @the-achieve-project/platform
+/docs/CODEOWNERS @the-achieve-project/platform
+Dockerfile* @the-achieve-project/platform
+*.Dockerfile @the-achieve-project/platform
+.dockerignore @the-achieve-project/platform
+docker-compose*.yml @the-achieve-project/platform
+docker-compose*.yaml @the-achieve-project/platform
+compose*.yml @the-achieve-project/platform
+compose*.yaml @the-achieve-project/platform
