@@ -1,25 +1,22 @@
 # frozen_string_literal: true
 
-require 'set'
-
 class DeviceDetector
+  # Brand from vendor fragments, e.g. 'MAAR' for Acer
+  # https://github.com/matomo-org/device-detector/blob/aa4f41b77058f32c19237d36b727f487a7f8c91b/Parser/VendorFragment.php
   class VendorFragment < Parser
     def name
-      vendor_fragment_info
+      regex_meta[:regex_name]
     end
 
     private
 
-    def vendor_fragment_info
-      from_cache(['vendor_fragment', self.class.name, user_agent]) do
-        return if regex_meta.nil? || regex_meta.empty?
-
-        regex_meta[:regex_name]
-      end
-    end
-
     def filenames
       ['vendorfragments.yml']
+    end
+
+    def parse_regexes(path, raw_regexes)
+      raw_regexes.each { |meta| meta[:regex] = "#{meta[:regex]}[^a-z0-9]+" }
+      super
     end
   end
 end
