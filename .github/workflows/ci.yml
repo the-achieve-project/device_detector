@@ -1,31 +1,61 @@
----
 name: CI
 
 on:
-  push:
-    branches: [ master, develop, ci ]
   pull_request:
+  push:
+    branches: [develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # /bin/sh in the debian ruby image is dash; bash keeps pipefail available.
+    shell: bash
 
 jobs:
-  rspec:
-    runs-on: ubuntu-latest
+  test:
+    # Our own runners, like every other repo. Each job runs in the official
+    # ruby image, so no setup-ruby on the runner.
+    runs-on: ${{ fromJSON(vars.CI_RUNNER) }}
+    container: ruby:${{ matrix.ruby }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        ruby:
-          - '4.0'
-          - '3.4'
-          - '3.3'
+        # Ruby releases with the Ruby2Shell (CVE-2026-132825) fixes.
+        ruby: ['4.0.10', '3.4.13', '3.3.14']
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Ruby
-        uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: ${{ matrix.ruby }}
-          bundler-cache: true
-
+      - uses: actions/checkout@v5
+      - name: Bundle
+        run: bundle install --jobs 4 --retry 3
       - name: Test
+        run: bundle exec rake test
+      # The container runs as root and the workspace is bind-mounted from the
+      # host: hand it back so the next job on a reused VM runner can clean it.
+      - name: Restore workspace ownership to the runner
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" || true
+
+  # Committed secrets fail CI - same check as the shared CI workflows.
+  secrets:
+    uses: the-achieve-project/.github/.github/workflows/ci-secrets.yml@main
+
+  # The required status check: fails unless the tests and the shared secret +
+  # vulnerability scans all succeeded.
+  ci:
+    needs: [test, secrets]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER) }}
+    steps:
+      - name: Fail unless every check succeeded
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         run: |
-          bundle exec rake test
+          echo "::error::CI did not pass - see the failed job above."
+          exit 1
+      - run: echo "CI passed"
