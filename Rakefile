@@ -87,47 +87,111 @@ task :update_fixtures do
   end
 end
 
-# Matomo keeps the OS tables in PHP, not YAML, so update_regexes does not carry
-# them. Rewrites the matching constants in lib/device_detector/os.rb.
+# Matomo keeps these tables in PHP, not YAML, so update_regexes does not carry
+# them. Each task rewrites the matching constants in lib/device_detector.
+module MatomoTables
+  module_function
+
+  # The body of a PHP array, without // comments
+  def php_array(php, name)
+    body = php[/\$#{name} = \[(.*?)\n    \];/m, 1] or raise "#{name} not found"
+    body.gsub(%r{^\s*//.*$}, '')
+  end
+
+  def php_strings(body)
+    body.scan(/'((?:[^'\\]|\\.)*)'/).flatten.map { |s| s.gsub("\\'", "'") }
+  end
+
+  def php_pairs(body)
+    php_strings(body).each_slice(2).to_a
+  end
+
+  def quote(string)
+    "'#{string.gsub("'", "\\\\'")}'"
+  end
+
+  def hash_constant(const, pairs)
+    lines = pairs.map { |k, v| "      #{quote(k)} => #{quote(v)}" }
+    "    #{const} = {\n#{lines.join(",\n")}\n    }.freeze"
+  end
+
+  # { 'name' => ['client hint', ...] }
+  def name_list_constant(const, body)
+    lines = body.scan(/'([^']+)'\s*=>\s*\[(.*?)\]/m).map do |name, hints|
+      "      #{quote(name)} => [#{php_strings(hints).map { |h| quote(h) }.join(', ')}]"
+    end
+    "    #{const} = {\n#{lines.join(",\n")}\n    }.freeze"
+  end
+
+  def word_rows(words, indent)
+    words.each_slice(10).map { |row| "#{indent}#{row.join(' ')}" }.join("\n")
+  end
+
+  # Replaces each constant together with the Matomo source link above it.
+  def rewrite(path, php_file, replacements)
+    commit = `git -C #{PIWIK_CHECKOUT_LOCATION} rev-parse HEAD`.strip
+    source = "https://github.com/matomo-org/device-detector/blob/#{commit}/#{php_file}"
+    ruby = File.read(path)
+    replacements.each do |const, code|
+      pattern = /    # https:\/\/github\.com\/matomo-org[^\n]*\n(?:    #[^\n]*\n|\n)*    #{const} = (?:\{.*?\n    \}\.freeze|Set\.new\(.*?\n    \))/m
+      ruby.sub!(pattern) { "    # #{source}\n#{code}" } or raise "#{const} not found in #{path}"
+    end
+    File.write(path, ruby)
+  end
+end
+
 desc 'update OS name, family, desktop and version-mapping tables from piwik project'
 task :update_os_tables do
   top = File.expand_path(__dir__)
   get_latest_piwik_checkout
+  t = MatomoTables
   php = File.read("#{PIWIK_CHECKOUT_LOCATION}/Parser/OperatingSystem.php")
-  commit = `git -C #{PIWIK_CHECKOUT_LOCATION} rev-parse HEAD`.strip
-  source = "https://github.com/matomo-org/device-detector/blob/#{commit}/Parser/OperatingSystem.php"
 
-  php_array = lambda do |name|
-    php[/\$#{name} = \[(.*?)\n    \];/m, 1] or raise "#{name} not found in OperatingSystem.php"
+  families = t.php_array(php, 'osFamilies').scan(/'([^']+)'\s*=>\s*\[(.*?)\]/m).map do |family, codes|
+    "      #{t.quote(family)} => %w[\n#{t.word_rows(t.php_strings(codes), '        ')}\n      ]"
   end
-  php_strings = ->(body) { body.scan(/'((?:[^'\\]|\\.)*)'/).flatten.map { |s| s.gsub("\\'", "'") } }
-  php_pairs = ->(body) { php_strings.call(body).each_slice(2).to_a }
-  quote = ->(s) { "'#{s.gsub("'", "\\\\'")}'" }
+  desktop = t.php_strings(t.php_array(php, 'desktopOsArray')).map { |s| t.quote(s) }
 
-  hash_constant = lambda do |const, pairs|
-    lines = pairs.map { |k, v| "      #{quote.call(k)} => #{quote.call(v)}" }
-    "    #{const} = {\n#{lines.join(",\n")}\n    }.freeze"
-  end
-
-  families = php_array.call('osFamilies').scan(/'([^']+)'\s*=>\s*\[(.*?)\]/m).map do |family, codes|
-    rows = php_strings.call(codes).each_slice(10).map { |row| "        #{row.join(' ')}" }
-    "      #{quote.call(family)} => %w[\n#{rows.join("\n")}\n      ]"
-  end
-  desktop = php_strings.call(php_array.call('desktopOsArray')).map { |s| quote.call(s) }
-
-  replacements = {
-    'OPERATING_SYSTEMS' => hash_constant.call('OPERATING_SYSTEMS', php_pairs.call(php_array.call('operatingSystems'))),
+  t.rewrite(
+    "#{top}/lib/device_detector/os.rb", 'Parser/OperatingSystem.php',
+    'OPERATING_SYSTEMS' => t.hash_constant('OPERATING_SYSTEMS', t.php_pairs(t.php_array(php, 'operatingSystems'))),
     'OS_FAMILIES' => "    OS_FAMILIES = {\n#{families.join(",\n")}\n    }.freeze",
-    'FIRE_OS_VERSION_MAPPING' => hash_constant.call('FIRE_OS_VERSION_MAPPING', php_pairs.call(php_array.call('fireOsVersionMapping'))),
-    'LINEAGE_OS_VERSION_MAPPING' => hash_constant.call('LINEAGE_OS_VERSION_MAPPING', php_pairs.call(php_array.call('lineageOsVersionMapping'))),
+    'FIRE_OS_VERSION_MAPPING' => t.hash_constant('FIRE_OS_VERSION_MAPPING', t.php_pairs(t.php_array(php, 'fireOsVersionMapping'))),
+    'LINEAGE_OS_VERSION_MAPPING' => t.hash_constant('LINEAGE_OS_VERSION_MAPPING', t.php_pairs(t.php_array(php, 'lineageOsVersionMapping'))),
+    'CLIENT_HINT_MAPPING' => t.name_list_constant('CLIENT_HINT_MAPPING', t.php_array(php, 'clientHintMapping')),
     'DESKTOP_OSS' => "    DESKTOP_OSS = Set.new(\n      [\n        #{desktop.join(', ')}\n      ]\n    )"
-  }
-
-  path = "#{top}/lib/device_detector/os.rb"
-  ruby = File.read(path)
-  replacements.each do |const, code|
-    pattern = /    # https:\/\/github\.com\/matomo-org[^\n]*\n(?:    #[^\n]*\n|\n)*    #{const} = (?:\{.*?\n    \}\.freeze|Set\.new\(.*?\n    \))/m
-    ruby.sub!(pattern) { "    # #{source}\n#{code}" } or raise "#{const} not found in os.rb"
-  end
-  File.write(path, ruby)
+  )
 end
+
+desc 'update device brand table from piwik project'
+task :update_device_tables do
+  top = File.expand_path(__dir__)
+  get_latest_piwik_checkout
+  t = MatomoTables
+  php = File.read("#{PIWIK_CHECKOUT_LOCATION}/Parser/Device/AbstractDeviceParser.php")
+
+  t.rewrite(
+    "#{top}/lib/device_detector/device.rb", 'Parser/Device/AbstractDeviceParser.php',
+    'DEVICE_BRANDS' => t.hash_constant('DEVICE_BRANDS', t.php_pairs(t.php_array(php, 'deviceBrands')))
+  )
+end
+
+desc 'update browser name, mobile-only and client hint tables from piwik project'
+task :update_browser_tables do
+  top = File.expand_path(__dir__)
+  get_latest_piwik_checkout
+  t = MatomoTables
+  php = File.read("#{PIWIK_CHECKOUT_LOCATION}/Parser/Client/Browser.php")
+
+  mobile_only = t.php_strings(t.php_array(php, 'mobileOnlyBrowsers'))
+
+  t.rewrite(
+    "#{top}/lib/device_detector/browser.rb", 'Parser/Client/Browser.php',
+    'AVAILABLE_BROWSERS' => t.hash_constant('AVAILABLE_BROWSERS', t.php_pairs(t.php_array(php, 'availableBrowsers'))),
+    'MOBILE_ONLY_BROWSERS' => "    MOBILE_ONLY_BROWSERS = Set.new(\n      %w[\n#{t.word_rows(mobile_only, '        ')}\n      ]\n    )",
+    'CLIENT_HINT_MAPPING' => t.name_list_constant('CLIENT_HINT_MAPPING', t.php_array(php, 'clientHintMapping'))
+  )
+end
+
+desc 'update all tables Matomo keeps in PHP'
+task update_tables: %i[update_os_tables update_device_tables update_browser_tables]

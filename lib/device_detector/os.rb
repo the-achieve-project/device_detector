@@ -3,14 +3,28 @@
 require 'set'
 
 class DeviceDetector
+  # Port of Matomo's Parser/OperatingSystem.php
+  # https://github.com/matomo-org/device-detector/blob/aa4f41b77058f32c19237d36b727f487a7f8c91b/Parser/OperatingSystem.php
   class OS < Parser
+    ANDROID_APPS = %w[
+      com.hisense.odinbrowser com.seraphic.openinet.pre
+      com.appssppa.idesktoppcbrowser every.browser.inc
+    ].freeze
+
+    WINDOWS_MINOR_VERSIONS = { 1 => '7', 2 => '8', 3 => '8.1' }.freeze
+
     class << self
+      # The OS family for an OS name or short name
+      def family(label)
+        FAMILY_TO_OS[OPERATING_SYSTEMS.key(label) || label]
+      end
+
+      def desktop_os?(name)
+        DESKTOP_OSS.include?(family(name))
+      end
+
       def mapped_os_version(version, mapping)
-        return if version.nil?
-
-        major_version = version.split('.').first
-
-        mapping[version] || mapping[major_version]
+        mapping[version] || mapping[version.to_i.to_s]
       end
     end
 
@@ -19,7 +33,7 @@ class DeviceDetector
     end
 
     def short_name
-      os_info[:short]
+      os_info[:short_name]
     end
 
     def family
@@ -31,23 +45,177 @@ class DeviceDetector
     end
 
     def full_version
-      raw_version = super.to_s.split('_').join('.')
-      raw_version == '' ? nil : raw_version
+      os_info[:version]
     end
 
     private
 
     def os_info
-      from_cache(['os_info', self.class.name, user_agent]) do
-        os_name = NameExtractor.new(user_agent, regex_meta).call
-        if os_name && (short = DOWNCASED_OPERATING_SYSTEMS[os_name.downcase])
-          os_name = OPERATING_SYSTEMS[short]
-        else
-          short = 'UNK'
-        end
-        { name: os_name, short: short, family: FAMILY_TO_OS[short] }
-      end
+      @os_info ||= parse
     end
+
+    # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity
+    # rubocop:disable Metrics/MethodLength, Metrics/PerceivedComplexity
+    def parse
+      agent = restore_user_agent_from_client_hints(user_agent.to_s)
+      from_hints = os_from_client_hints
+      from_agent = os_from_user_agent(agent)
+
+      if from_hints[:name]
+        name = from_hints[:name]
+        version = from_hints[:version]
+
+        # use version from user agent if none was provided in client hints, but os family from
+        # useragent matches
+        if version.empty? && self.class.family(name) == self.class.family(from_agent[:name])
+          version = from_agent[:version]
+        end
+
+        # On Windows, version 0.0.0 can be either 7, 8 or 8.1
+        if name == 'Windows' && version == '0.0.0'
+          version = from_agent[:version] == '10' ? '' : from_agent[:version]
+        end
+
+        version = from_agent[:version] if name == 'Puffin OS'
+
+        # If the OS name detected from client hints matches the OS family from user agent but the
+        # os name is another, we use the one from user agent, as it might be more detailed
+        if from_agent[:name] != name && self.class.family(from_agent[:name]) == name
+          name = from_agent[:name]
+
+          version = '' if %w[LeafOS HarmonyOS].include?(name)
+          version = from_agent[:version] if name == 'PICO OS'
+          if name == 'Fire OS' && !from_hints[:version].empty?
+            version = self.class.mapped_os_version(version, FIRE_OS_VERSION_MAPPING) || ''
+          end
+        end
+
+        short = from_hints[:short_name]
+
+        # Chrome OS is in some cases reported as Linux in client hints, we fix this only if the
+        # version matches
+        if name == 'GNU/Linux' && from_agent[:name] == 'Chrome OS' &&
+           from_hints[:version] == from_agent[:version]
+          name = from_agent[:name]
+          short = from_agent[:short_name]
+        end
+
+        # Chrome OS is in some cases reported as Android in client hints
+        if name == 'Android' && from_agent[:name] == 'Chrome OS'
+          name = from_agent[:name]
+          version = ''
+          short = from_agent[:short_name]
+        end
+
+        # Meta Horizon is reported as Linux in client hints
+        if name == 'GNU/Linux' && from_agent[:name] == 'Meta Horizon'
+          name = from_agent[:name]
+          short = from_agent[:short_name]
+        end
+      elsif from_agent[:name]
+        name = from_agent[:name]
+        version = from_agent[:version]
+        short = from_agent[:short_name]
+      else
+        return {}
+      end
+
+      family = FAMILY_TO_OS[short]
+      app = client_hint.app
+
+      if name != 'Android' && ANDROID_APPS.include?(app)
+        name = 'Android'
+        family = 'Android'
+        short = 'ADR'
+        version = ''
+      end
+
+      if name != 'Lineage OS' && app == 'org.lineageos.jelly'
+        name = 'Lineage OS'
+        family = 'Android'
+        short = 'LEN'
+        version = self.class.mapped_os_version(version, LINEAGE_OS_VERSION_MAPPING) || ''
+      end
+
+      if name != 'Fire OS' && app == 'org.mozilla.tv.firefox'
+        name = 'Fire OS'
+        family = 'Android'
+        short = 'FIR'
+        version = self.class.mapped_os_version(version, FIRE_OS_VERSION_MAPPING) || ''
+      end
+
+      short = OPERATING_SYSTEMS.key(name) || short
+
+      { name: name, short_name: short, version: version.empty? ? nil : version, family: family }
+    end
+    # rubocop:enable Metrics/MethodLength, Metrics/PerceivedComplexity
+    # rubocop:enable Metrics/AbcSize, Metrics/CyclomaticComplexity
+
+    # The OS that can be safely detected from client hints
+    def os_from_client_hints
+      return { version: '' } if client_hint.platform.empty?
+
+      hint_name = apply_client_hint_mapping(client_hint.platform, CLIENT_HINT_MAPPING)
+      short, name = OPERATING_SYSTEMS.find { |_, os_name| fuzzy_compare(hint_name, os_name) }
+      version = client_hint.platform_version
+
+      if name == 'Windows'
+        major_version = version.to_i
+        minor_version = version.split('.', 2)[1].to_i
+
+        if major_version.zero?
+          version = WINDOWS_MINOR_VERSIONS.fetch(minor_version, version)
+        elsif major_version < 11
+          version = '10'
+        else
+          version = '11'
+        end
+      end
+
+      # On Windows, version 0.0.0 can be either 7, 8 or 8.1, so we return 0.0.0
+      version = '' if name != 'Windows' && version != '0.0.0' && version.to_i.zero?
+
+      { name: name, short_name: short, version: build_version(version, []) }
+    end
+
+    # The OS that can be detected from the user agent
+    def os_from_user_agent(agent)
+      regex, match = first_match(regexes, self.class.name, agent)
+      return { version: '' } unless regex
+
+      name, short = short_os_data(build_by_match(regex[:name], match))
+      return { version: '' } if name.empty?
+
+      version = regex.key?(:version) ? build_version(regex[:version], match) : ''
+
+      regex[:versions]&.each do |version_regex|
+        version_match = version_regex[:regex].match(agent)
+        next unless version_match
+
+        if version_regex.key?(:name)
+          name, short = short_os_data(build_by_match(version_regex[:name], version_match))
+        end
+        if version_regex.key?(:version)
+          version = build_version(version_regex[:version], version_match)
+        end
+        break
+      end
+
+      { name: name, short_name: short, version: version }
+    end
+
+    def short_os_data(name)
+      short = DOWNCASED_OPERATING_SYSTEMS[name.downcase]
+      short ? [OPERATING_SYSTEMS[short], short] : [name, 'UNK']
+    end
+
+    # https://github.com/matomo-org/device-detector/blob/aa4f41b77058f32c19237d36b727f487a7f8c91b/Parser/OperatingSystem.php
+    CLIENT_HINT_MAPPING = {
+      'GNU/Linux' => ['Linux'],
+      'Mac' => ['MacOS', 'Mac OS X', 'MacIntel'],
+      'Puffin OS' => ['Cloud Phone 2.4'],
+      'Windows' => ['Win32']
+    }.freeze
 
     # https://github.com/matomo-org/device-detector/blob/aa4f41b77058f32c19237d36b727f487a7f8c91b/Parser/OperatingSystem.php
     DESKTOP_OSS = Set.new(
@@ -275,7 +443,7 @@ class DeviceDetector
     }.freeze
 
     DOWNCASED_OPERATING_SYSTEMS = OPERATING_SYSTEMS.each_with_object({}) do |(short, long), h|
-      h[long.downcase] = short
+      h[long.downcase] ||= short
     end.freeze
 
     APPLE_OS_NAMES = Set.new(%w[iPadOS tvOS watchOS iOS Mac]).freeze

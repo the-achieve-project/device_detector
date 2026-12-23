@@ -55,7 +55,7 @@ describe DeviceDetector do
                 if short_name.nil? && f['os']['name']
                   short_name = DeviceDetector::OS::OPERATING_SYSTEMS[f['os']['name']]
                 end
-                detector_short_name = detector.client_hint&.os_short_name || os.short_name
+                detector_short_name = os.short_name
 
                 unless short_name.nil?
                   assert_equal short_name, detector_short_name, 'failed os short name detection'
