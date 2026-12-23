@@ -20,9 +20,12 @@ defaults:
 
 jobs:
   test:
-    # Our own runners, like every other repo. Each job runs in the official
-    # ruby image, so no setup-ruby on the runner.
-    runs-on: ${{ fromJSON(vars.CI_RUNNER) }}
+    # GitHub-hosted, unlike our other repos, on purpose: this repo is public (a
+    # fork of podigee/device_detector), our runner groups refuse public repos
+    # (anyone can open a PR here, and our runners share the production EKS
+    # nodes), and hosted minutes are free for public repos. The job runs in the
+    # official ruby image, so the Ruby is exactly the one achieve-api ships.
+    runs-on: ubuntu-latest
     container: ruby:${{ matrix.ruby }}
     timeout-minutes: 20
     strategy:
@@ -36,22 +39,15 @@ jobs:
         run: bundle install --jobs 4 --retry 3
       - name: Test
         run: bundle exec rake test
-      # The container runs as root and the workspace is bind-mounted from the
-      # host: hand it back so the next job on a reused VM runner can clean it.
-      - name: Restore workspace ownership to the runner
-        if: always()
-        run: chown -R "$(stat -c '%u:%g' "$RUNNER_TEMP")" "$GITHUB_WORKSPACE" || true
 
-  # Committed secrets fail CI - same check as the shared CI workflows.
-  secrets:
-    uses: the-achieve-project/.github/.github/workflows/ci-secrets.yml@main
-
-  # The required status check: fails unless the tests and the shared secret +
-  # vulnerability scans all succeeded.
+  # The required status check: fails unless every test job succeeded. The
+  # shared secrets workflow (the-achieve-project/.github ci-secrets.yml) is
+  # private, so a public repo can't call it; GitHub's own secret scanning
+  # covers public repos.
   ci:
-    needs: [test, secrets]
+    needs: [test]
     if: ${{ !cancelled() }}
-    runs-on: ${{ fromJSON(vars.CI_RUNNER) }}
+    runs-on: ubuntu-latest
     steps:
       - name: Fail unless every check succeeded
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
